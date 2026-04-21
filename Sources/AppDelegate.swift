@@ -2281,6 +2281,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     var shortcutLayoutCharacterProvider: (UInt16, NSEvent.ModifierFlags) -> String? = KeyboardLayout.character(forKeyCode:modifierFlags:)
     private var workspaceObserver: NSObjectProtocol?
     private var lifecycleSnapshotObservers: [NSObjectProtocol] = []
+
+    // When a display goes through a sleep/wake cycle, some monitors briefly
+    // advertise a lower-resolution EDID (a phantom secondary screen). AppKit
+    // clamps the window to fit it and the shrunken size persists after the
+    // real display returns. We capture each main terminal window's frame
+    // before sleep and re-apply it whenever the display configuration changes,
+    // but only within a short grace period so we don't clobber user-initiated
+    // resizes that happen long after wake.
+    private var preSleepMainWindowFrames: [ObjectIdentifier: NSRect] = [:]
+    private var preSleepCaptureTimestamp: Date?
+    static let postSleepFrameRestoreWindow: TimeInterval = 60
+
+    nonisolated static func isPreSleepCaptureStale(
+        capturedAt: Date?,
+        graceWindow: TimeInterval = postSleepFrameRestoreWindow,
+        now: Date = Date()
+    ) -> Bool {
+        guard let capturedAt else { return true }
+        return now.timeIntervalSince(capturedAt) >= graceWindow
+    }
     private var windowKeyObserver: NSObjectProtocol?
     private var shortcutMonitor: Any?
     private var shortcutDefaultsObserver: NSObjectProtocol?
@@ -4396,6 +4416,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
         }
         lifecycleSnapshotObservers.append(didWakeObserver)
+
+        let willSleepObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.capturePreSleepMainWindowFrames()
+            }
+        }
+        lifecycleSnapshotObservers.append(willSleepObserver)
+
+        let screensDidSleepObserver = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.capturePreSleepMainWindowFrames()
+            }
+        }
+        lifecycleSnapshotObservers.append(screensDidSleepObserver)
+
+        let screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.restorePreSleepMainWindowFramesIfFresh()
+            }
+        }
+        lifecycleSnapshotObservers.append(screenParamsObserver)
+    }
+
+    private func capturePreSleepMainWindowFrames() {
+        preSleepMainWindowFrames.removeAll()
+        for window in NSApp.windows where isMainTerminalWindow(window) {
+            preSleepMainWindowFrames[ObjectIdentifier(window)] = window.frame
+        }
+        preSleepCaptureTimestamp = Date()
+    }
+
+    private func restorePreSleepMainWindowFramesIfFresh() async {
+        if Self.isPreSleepCaptureStale(capturedAt: preSleepCaptureTimestamp) {
+            preSleepMainWindowFrames.removeAll()
+            preSleepCaptureTimestamp = nil
+            return
+        }
+        // Let AppKit finish applying its own frame changes before we set ours;
+        // otherwise macOS reclamps the window right after we restore it.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        for window in NSApp.windows where isMainTerminalWindow(window) {
+            guard let saved = preSleepMainWindowFrames[ObjectIdentifier(window)] else { continue }
+            if window.frame != saved {
+                window.setFrame(saved, display: true, animate: false)
+            }
+        }
     }
 
     private func socketListenerConfigurationIfEnabled() -> (mode: SocketControlMode, path: String)? {
